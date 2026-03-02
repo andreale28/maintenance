@@ -3,7 +3,13 @@ import numpy as np
 import matplotlib.pyplot as plt
 import os
 from sksurv.ensemble import GradientBoostingSurvivalAnalysis
-from sksurv.metrics import concordance_index_censored
+from sksurv.metrics import (
+    concordance_index_censored,
+    integrated_brier_score,
+    brier_score,
+)
+from sksurv.nonparametric import kaplan_meier_estimator
+from sksurv.functions import StepFunction
 from sklearn.model_selection import GridSearchCV, RepeatedKFold, train_test_split
 
 # [P1-2] Định nghĩa rõ ràng các trạng thái hợp lệ
@@ -200,6 +206,9 @@ class GrinderAIOptimized:
         print(f" Khoảng cách   : {abs(c_train - c_test) * 100:.1f}%")
         print("=" * 50)
 
+        # === Integrated Brier Score (IBS) — đánh giá calibration + discrimination ===
+        self._evaluate_calibration(diag_model, X_train, y_train, X_test, y_test)
+
         # [P1-1] Refit trên toàn bộ dữ liệu với tham số tối ưu
         print("[*] Refit mô hình trên toàn bộ dữ liệu...")
         final_model = GradientBoostingSurvivalAnalysis(
@@ -212,6 +221,76 @@ class GrinderAIOptimized:
         print(f" C-index Full  : {c_full:.4f}")
 
         return X_test, y_test
+
+    def _evaluate_calibration(self, model, X_train, y_train, X_test, y_test):
+        """Đánh giá calibration bằng IBS và so sánh với KM baseline.
+
+        IBS (Integrated Brier Score) đo cả calibration lẫn discrimination:
+        - Calibration: xác suất dự đoán có khớp thực tế không?
+        - Discrimination: model xếp hạng tốt không?
+
+        KM baseline: mô hình Kaplan-Meier không dùng features — nếu model
+        không thắng KM, features không thêm giá trị thực sự.
+        """
+        # Chọn time points trong khoảng an toàn của training data
+        # Dùng percentile 10-90 để tránh ngoại suy ở biên
+        lower = np.percentile(y_train["time"], 10)
+        upper = np.percentile(y_train["time"], 90)
+        times = np.linspace(lower, upper, 50)
+
+        # --- Model IBS ---
+        surv_funcs = model.predict_survival_function(X_test)
+        surv_prob = np.vstack([fn(times) for fn in surv_funcs])
+        ibs_model = integrated_brier_score(y_train, y_test, surv_prob, times)
+
+        # --- KM Baseline IBS (không dùng features) ---
+        km_time, km_prob = kaplan_meier_estimator(y_train["event"], y_train["time"])
+        km_func = StepFunction(km_time, km_prob)
+        km_surv_prob = np.tile(km_func(times), (len(y_test), 1))
+        ibs_km = integrated_brier_score(y_train, y_test, km_surv_prob, times)
+
+        # --- Brier Score tại các mốc thời gian cụ thể ---
+        # Chọn 5 mốc đều trong khoảng đánh giá
+        time_checkpoints = np.linspace(lower, upper, 5)
+        _, bs_model = brier_score(y_train, y_test, surv_prob, times)
+        _, bs_km = brier_score(y_train, y_test, km_surv_prob, times)
+
+        # Tìm Brier scores gần nhất với các mốc thời gian
+        checkpoint_indices = [np.argmin(np.abs(times - t)) for t in time_checkpoints]
+
+        print("\n" + "-" * 50)
+        print(" ĐÁNH GIÁ CALIBRATION (Integrated Brier Score)")
+        print("-" * 50)
+        print(f" IBS Model     : {ibs_model:.4f}")
+        print(f" IBS KM (base) : {ibs_km:.4f}")
+        improvement = (1 - ibs_model / ibs_km) * 100 if ibs_km > 0 else 0
+        print(f" Cải thiện     : {improvement:.1f}% so với KM baseline")
+
+        if ibs_model < ibs_km:
+            print(" => Model TỐT HƠN KM baseline — features thêm giá trị thực sự")
+        else:
+            print(
+                " => CẢNH BÁO: Model KHÔNG tốt hơn KM — features có thể không hữu ích"
+            )
+
+        # Thang đánh giá IBS
+        if ibs_model < 0.15:
+            print(f" => IBS {ibs_model:.4f} < 0.15: Xuất sắc")
+        elif ibs_model < 0.20:
+            print(f" => IBS {ibs_model:.4f} < 0.20: Tốt")
+        elif ibs_model < 0.25:
+            print(f" => IBS {ibs_model:.4f} < 0.25: Trung bình")
+        else:
+            print(f" => IBS {ibs_model:.4f} >= 0.25: Kém (không hơn random)")
+
+        # Brier Score tại các mốc thời gian
+        print("\n Brier Score theo thời gian:")
+        print(f" {'Giờ':>8s}  {'Model':>8s}  {'KM':>8s}  {'Thắng?':>8s}")
+        for idx, t in zip(checkpoint_indices, time_checkpoints):
+            winner = "Model" if bs_model[idx] < bs_km[idx] else "KM"
+            print(f" {t:8.1f}  {bs_model[idx]:8.4f}  {bs_km[idx]:8.4f}  {winner:>8s}")
+
+        print("-" * 50)
 
     def final_report(self, last_state, current_runtime):
         # Dự báo B10
