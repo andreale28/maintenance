@@ -13,6 +13,17 @@ KNOWN_STATUSES = {"RUNNING"} | KNOWN_FAILURE
 # [P2] Số chu kỳ tối thiểu cho 3-fold CV trên 70% train split
 MIN_CYCLES = 9
 
+FEATURE_COLUMNS = [
+    "temp_mean",
+    "vibe_mean",
+    "temp_std",
+    "vibe_std",
+    "temp_max",
+    "vibe_max",
+    "temp_slope",
+    "vibe_slope",
+]
+
 
 class GrinderAIOptimized:
     def __init__(self):
@@ -37,6 +48,27 @@ class GrinderAIOptimized:
         df["Temperature"] = pd.to_numeric(df["Temperature"], errors="coerce")
         df = df.dropna(subset=["Vibration_RMS", "Temperature"]).sort_values("Timestamp")
 
+        def extract_cycle_features(temp_values, vibe_values):
+            temp_arr = np.asarray(temp_values, dtype=float)
+            vibe_arr = np.asarray(vibe_values, dtype=float)
+
+            def calc_slope(values):
+                if len(values) < 3:
+                    return 0.0
+                x = np.arange(len(values), dtype=float)
+                return float(np.polyfit(x, values, 1)[0])
+
+            return {
+                "temp_mean": float(np.mean(temp_arr)),
+                "vibe_mean": float(np.mean(vibe_arr)),
+                "temp_std": float(np.std(temp_arr, ddof=0)),
+                "vibe_std": float(np.std(vibe_arr, ddof=0)),
+                "temp_max": float(np.max(temp_arr)),
+                "vibe_max": float(np.max(vibe_arr)),
+                "temp_slope": calc_slope(temp_arr),
+                "vibe_slope": calc_slope(vibe_arr),
+            }
+
         # [P1-2] Trích xuất chu kỳ (TTF) với kiểm tra trạng thái rõ ràng
         cycles, start_t, t_list, v_list = [], None, [], []
         unknown_count = 0
@@ -57,12 +89,12 @@ class GrinderAIOptimized:
             elif status in KNOWN_FAILURE and start_t is not None:
                 duration = (row["Timestamp"] - start_t).total_seconds() / 3600
                 if duration > 1.0:
+                    feature_values = extract_cycle_features(t_list, v_list)
                     cycles.append(
                         {
                             "time": duration,
                             "event": True,
-                            "temp": np.mean(t_list),
-                            "vibe": np.mean(v_list),
+                            **feature_values,
                         }
                     )
                 start_t, t_list, v_list = None, [], []
@@ -80,24 +112,41 @@ class GrinderAIOptimized:
             )
 
         data = pd.DataFrame(cycles)
-        X = data[["temp", "vibe"]]
+        X = data[FEATURE_COLUMNS]
         y = np.empty(len(data), dtype=[("event", bool), ("time", float)])
         y["event"], y["time"] = data["event"].values, data["time"].values
 
-        # Lưu lại trạng thái máy cuối cùng để dự báo
-        last_state = pd.DataFrame(
-            {
-                "temp": [df["Temperature"].iloc[-1]],
-                "vibe": [df["Vibration_RMS"].iloc[-1]],
-            }
-        )
-        current_runtime = 0
+        current_runtime = 0.0
         if start_t is not None:
-            current_runtime = (
-                df["Timestamp"].iloc[-1] - start_t
-            ).total_seconds() / 3600
+            current_runtime = float(
+                (df["Timestamp"].iloc[-1] - start_t).total_seconds() / 3600
+            )
+
+        if len(t_list) > 0 and len(v_list) > 0:
+            last_feature_values = extract_cycle_features(t_list, v_list)
+        else:
+            last_feature_values = extract_cycle_features(
+                [float(df["Temperature"].iloc[-1])],
+                [float(df["Vibration_RMS"].iloc[-1])],
+            )
+        last_state = pd.DataFrame([last_feature_values], columns=FEATURE_COLUMNS)
+
+        if not np.isfinite(X.to_numpy(dtype=float)).all():
+            raise ValueError("Feature matrix X chứa NaN hoặc Inf")
+        if not np.isfinite(last_state.to_numpy(dtype=float)).all():
+            raise ValueError("last_state chứa NaN hoặc Inf")
+        if list(last_state.columns) != list(X.columns):
+            raise ValueError("Schema last_state không khớp với X")
 
         print(f"[*] Trích xuất được {len(cycles)} chu kỳ hợp lệ")
+        print(f"[*] Số features: {len(FEATURE_COLUMNS)} -> {FEATURE_COLUMNS}")
+        for feature_name in FEATURE_COLUMNS:
+            print(
+                f"    - {feature_name}: "
+                f"min={X[feature_name].min():.4f}, max={X[feature_name].max():.4f}"
+            )
+        print("[*] last_state khớp schema với X")
+
         return X, y, last_state, current_runtime
 
     def tune_and_train(self, X, y):
