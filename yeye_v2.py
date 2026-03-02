@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import os
 from sksurv.ensemble import GradientBoostingSurvivalAnalysis
 from sksurv.metrics import concordance_index_censored
-from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.model_selection import GridSearchCV, RepeatedKFold, train_test_split
 
 # [P1-2] Định nghĩa rõ ràng các trạng thái hợp lệ
 KNOWN_FAILURE = {"MAINTENANCE_START", "MAINTENANCE_PROGRESS"}
@@ -101,33 +101,53 @@ class GrinderAIOptimized:
         return X, y, last_state, current_runtime
 
     def tune_and_train(self, X, y):
-        # Chia Train/Test để kiểm tra Overfitting
+        # Dải tham số mở rộng — bao gồm dropout_rate để regularization
+        # dropout_rate: % base learners bị loại mỗi vòng lặp (thay thế/bổ sung cho shrinkage)
+        # subsample < 1.0: Stochastic Gradient Boosting — giảm overfitting
+        # max_depth=2 + min_samples_leaf=5: tương tác features mà không overfitting
+        param_grid = {
+            "n_estimators": [50, 100, 200],  # Cân bằng giữa độ chính xác và tốc độ
+            "learning_rate": [0.01, 0.05, 0.1],  # Dải rộng
+            "max_depth": [1, 2],  # Stumps + cây 2 tầng (tương tác temp*vibe)
+            "min_samples_leaf": [5],  # Ép mỗi lá >= 5 mẫu — chống overfitting depth=2
+            "dropout_rate": [
+                0.0,
+                0.1,
+                0.2,
+            ],  # Regularization: loại bỏ % base learners mỗi vòng
+            "subsample": [0.8, 1.0],  # Stochastic GB
+        }
+
+        # === GridSearchCV trên TOÀN BỘ dữ liệu ===
+        # Dữ liệu quá nhỏ (24 mẫu) để tách train/test rồi mới inner-CV
+        # 4 folds × 5 repeats = 20 đánh giá/tổ hợp → ước lượng ổn định
+        repeated_cv = RepeatedKFold(n_splits=4, n_repeats=5, random_state=42)
+
+        print(
+            "[*] Đang thực hiện Tuning (GridSearch + RepeatedKFold trên toàn bộ dữ liệu)..."
+        )
+        gb = GradientBoostingSurvivalAnalysis(random_state=42)
+        cv = GridSearchCV(gb, param_grid, cv=repeated_cv, n_jobs=-1)
+        cv.fit(X, y)  # Dùng toàn bộ 24 mẫu cho CV
+
+        c_cv = cv.best_score_  # Mean CV score — metric chính
+
+        # === Train/Test split để chẩn đoán overfitting (metric phụ) ===
         X_train, X_test, y_train, y_test = train_test_split(
             X, y, test_size=0.3, random_state=42
         )
-
-        # Định nghĩa các dải tham số an toàn cho dữ liệu nhỏ
-        param_grid = {
-            "n_estimators": [20, 35, 50],  # Giảm mạnh số lượng cây
-            "learning_rate": [0.01, 0.02, 0.05],  # Học chậm lại
-            "max_depth": [1],  # Chỉ dùng cây 1 tầng (Decision Stumps)
-            "min_samples_leaf": [3, 5],  # Ép mỗi quy luật phải đúng với nhiều mẫu
-        }
-
-        print("[*] Đang thực hiện Tuning (GridSearch) để chống Overfitting...")
-        gb = GradientBoostingSurvivalAnalysis(random_state=42)
-        cv = GridSearchCV(gb, param_grid, cv=3, n_jobs=-1)
-        cv.fit(X_train, y_train)
-
-        # Đánh giá trên split để chẩn đoán overfitting
-        split_model = cv.best_estimator_
-        c_train = split_model.score(X_train, y_train)
-        c_test = split_model.score(X_test, y_test)
+        diag_model = GradientBoostingSurvivalAnalysis(
+            **cv.best_params_, random_state=42
+        )
+        diag_model.fit(X_train, y_train)
+        c_train = diag_model.score(X_train, y_train)
+        c_test = diag_model.score(X_test, y_test)
 
         print("\n" + "=" * 50)
         print(f" THAM SỐ TỐI ƯU: {cv.best_params_}")
-        print(f" C-index Train: {c_train:.4f}")
-        print(f" C-index Test : {c_test:.4f}")
+        print(f" C-index CV    : {c_cv:.4f}  (mean of 20 folds — metric chính)")
+        print(f" C-index Train : {c_train:.4f}  (chẩn đoán overfitting)")
+        print(f" C-index Test  : {c_test:.4f}  (trên {len(y_test)} mẫu — tham khảo)")
         print(f" Khoảng cách   : {abs(c_train - c_test) * 100:.1f}%")
         print("=" * 50)
 
