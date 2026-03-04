@@ -88,7 +88,25 @@ Standard classification (fail/not-fail) discards temporal information. Survival 
 - **Remaining useful life (RUL)** — how many hours remain before the B10 threshold
 - **Full survival curves** — probability of survival at any future time point
 
-`GradientBoostingSurvivalAnalysis` from scikit-survival handles censored data natively and captures non-linear feature interactions that Cox PH models miss.
+`GradientBoostingSurvivalAnalysis` from scikit-survival handles censored data natively and captures non-linear feature interactions while remaining controllable for small datasets.
+
+### Alternatives Considered
+
+| Algorithm                             | Why not primary for this dataset                                                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Cox Proportional Hazards              | Assumes a linear log-risk relationship and proportional hazards over time. With only two sensors and non-linear degradation patterns, this can be too restrictive. |
+| Random Survival Forest                | Flexible but tends to need larger sample sizes for stable splits. With ~24 cycles, tree ensembles can become high-variance unless heavily constrained.             |
+| Binary classification (fail/not-fail) | Discards failure timing. It cannot directly produce survival curves, B10 lifetime, or time-indexed RUL.                                                            |
+| Kaplan-Meier baseline                 | Useful as a reference curve, but feature-agnostic: every machine receives the same survival estimate regardless of current sensor state.                           |
+
+### Why Gradient Boosting Fits Here
+
+- Uses a survival objective that supports right-censoring in the target format (`event`, `time`)
+- Captures non-linear relationships through additive weak learners
+- Works with strict capacity controls suitable for small data (`max_depth=1`, `min_samples_leaf=5`)
+- Produces calibrated survival functions needed for B10 and RUL decisions
+
+> Current dataset note: the extracted cycles in this run are observed maintenance events (`event=True` for all rows), but the pipeline and model remain censoring-capable for future partially observed cycles.
 
 ## Pipeline Configuration
 
@@ -106,6 +124,8 @@ param_grid = {
 
 **18 total combinations.** The grid is deliberately compact — with ~24 training cycles, a large search space risks selecting parameters that exploit fold-specific noise.
 
+`GridSearchCV` runs with `n_jobs=-1` to evaluate combinations in parallel on available CPU cores.
+
 ### Nested Cross-Validation
 
 With only ~24 cycles, a single 70/30 train/test split leaves ~7 test samples — far too volatile for reliable evaluation. The pipeline uses **nested CV** to evaluate the entire tuning+training pipeline without data leakage:
@@ -115,11 +135,34 @@ Outer loop (evaluation):  RepeatedKFold(n_splits=4, n_repeats=5)  → 20 folds
 Inner loop (tuning):      KFold(n_splits=3, shuffle=True)          → 3 folds per outer train set
 ```
 
+### Why these split sizes
+
+For `n = 24` cycles:
+
+| Split                                    | Formula      | Approx size |
+| ---------------------------------------- | ------------ | ----------- |
+| Outer train (4-fold)                     | `(3/4) * 24` | 18          |
+| Outer test (4-fold)                      | `(1/4) * 24` | 6           |
+| Inner train (3-fold on outer train)      | `(2/3) * 18` | 12          |
+| Inner validation (3-fold on outer train) | `(1/3) * 18` | 6           |
+
+Why outer 4-fold: it keeps test folds large enough (~6) to reduce metric volatility while preserving enough training data for inner tuning.
+
+Why inner 3-fold: it is the lightest stable choice for `GridSearchCV` on small outer-train sets; additional folds increase compute with limited stability gain.
+
 - **Outer loop** produces 20 independent C-index and IBS estimates, each on held-out data the inner loop never saw
 - **Inner loop** runs `GridSearchCV` on the outer training fold to find best hyperparameters
 - **No repeats on inner loop** — the outer loop's 20 evaluations already cover variance
 
-After nested CV reporting, a **final refit** runs `GridSearchCV` on all data to produce the deployed model.
+### Why nested CV avoids leakage
+
+If hyperparameters are tuned and evaluated on the same cross-validation layer, model selection bias inflates reported performance. Nested CV separates these responsibilities:
+
+- Inner CV selects hyperparameters on outer-train data only
+- Outer test data remains untouched until final scoring
+- Aggregated outer-fold metrics estimate full pipeline generalization (tuning + training)
+
+After nested CV reporting, a **final refit** runs `GridSearchCV` with `RepeatedKFold(n_splits=4, n_repeats=5)` on all data to produce the deployed model.
 
 ### Evaluation Metrics
 
@@ -201,6 +244,23 @@ Core regularization parameters are completely stable. Only `learning_rate` and `
 | Current runtime       | 582 hours  |
 | B10 lifetime          | 1117 hours |
 | Remaining useful life | 535 hours  |
+
+## Suggested Improvements
+
+Prioritized technical improvements for the next iteration:
+
+1. **Add uncertainty intervals (high impact)**
+   - Report bootstrap confidence intervals for C-index, IBS, B10, and RUL to quantify uncertainty with small sample size.
+2. **Add temporal robustness validation (high impact)**
+   - Compare current shuffled nested CV with a time-ordered split experiment to detect sensitivity to temporal drift.
+3. **Add feature contribution analysis (medium impact)**
+   - Add permutation importance or ablation tests to quantify the contribution of each engineered feature.
+4. **Expand calibration diagnostics (medium impact)**
+   - Add time-sliced Brier diagnostics or calibration plots to verify probability quality over early/mid/late horizons.
+5. **Define retraining policy (medium impact)**
+   - Introduce concrete retraining triggers (e.g., data volume threshold, degradation in C-index/IBS, or shift in status distribution).
+
+These are roadmap items and are not part of the current implementation.
 
 ## Outputs
 
