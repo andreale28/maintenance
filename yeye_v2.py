@@ -153,10 +153,10 @@ class GrinderAIOptimized:
         return X, y, last_state, current_runtime
 
     def tune_and_train(self, X, y):
-        # Dải tham số mở rộng — bao gồm dropout_rate để regularization
-        # dropout_rate: % base learners bị loại mỗi vòng lặp
+        # Dải tham số — thiết kế cho small-data (~24 chu kỳ)
+        # max_depth=1: Decision Stumps — tránh overfitting triệt để
+        # min_samples_leaf=5: mỗi lá cần ≥5 mẫu
         # subsample < 1.0: Stochastic Gradient Boosting — giảm overfitting
-        # max_depth=2 + min_samples_leaf=5: tương tác features mà không overfitting
         param_grid = {
             "n_estimators": [50, 100, 200],
             "learning_rate": [0.01, 0.05, 0.1],
