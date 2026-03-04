@@ -150,6 +150,11 @@ class GrinderAIOptimized:
             )
         print("[*] last_state khớp schema với X")
 
+        # Xuất dữ liệu chu kỳ ra CSV để tự kiểm tra
+        output_path = "preprocessed_cycles.csv"
+        data.to_csv(output_path, index=False)
+        print(f"[+] Đã xuất {len(data)} chu kỳ ra: {output_path}")
+
         return X, y, last_state, current_runtime
 
     def tune_and_train(self, X, y):
