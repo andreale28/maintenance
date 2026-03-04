@@ -24,6 +24,21 @@ Input file: `grinderdataver2.csv`
 
 The pipeline recognizes exactly three statuses. Rows with any other value (including NaN or empty) are silently dropped with a warning count.
 
+### Data Quality Assumptions
+
+The current pipeline assumes the following data conditions. Some violations fail fast, others can degrade quality silently.
+
+| Assumption                                                                     | Where it is handled                                         | Practical risk if violated                                 |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------- | ---------------------------------------------------------- |
+| `Timestamp` can be parsed to datetime                                          | `pd.to_datetime` in `yeye_v2.py:49`                         | Pipeline fails early                                       |
+| Sensor columns are numeric                                                     | `pd.to_numeric(..., errors="coerce")` in `yeye_v2.py:50-51` | Non-numeric values become NaN and are dropped              |
+| Valid statuses are only `RUNNING`, `MAINTENANCE_START`, `MAINTENANCE_PROGRESS` | `KNOWN_STATUSES` in `yeye_v2.py:13-14`                      | Unknown states are skipped, reducing effective sample size |
+| Cycles shorter than 1 hour are noise                                           | Duration gate in `yeye_v2.py:94`                            | Very short true events are removed from training           |
+| Feature values are finite                                                      | NaN/Inf checks in `yeye_v2.py:137-140`                      | Run aborts if non-finite values survive preprocessing      |
+| Inference schema equals training schema                                        | Schema check in `yeye_v2.py:141-142`                        | Run aborts if feature layout changes                       |
+
+The pipeline does not currently enforce physical bounds (for example `Temperature > 0` or non-negative vibration), so domain-level sensor validation remains an operational responsibility.
+
 ## Preprocessing
 
 The raw CSV is a flat time series — one row per sensor reading. The pipeline converts it into **operational cycles** suitable for survival analysis:
@@ -71,6 +86,8 @@ dtype = [("event", bool), ("time", float)]
 ### 5. Inference State (`last_state`)
 
 If the machine is currently running (no failure boundary yet), the pipeline computes features from the in-progress cycle using the same `extract_cycle_features()` function. This ensures **train/inference feature parity** — the model predicts on the same feature space it was trained on.
+
+Fallback behavior: if no active RUNNING segment exists at prediction time, `last_state` is built from the single last sensor row (`yeye_v2.py:130-134`). In that case, slope features default to 0 because only one sample is available.
 
 ### 6. Validation Checks
 
@@ -199,6 +216,19 @@ The pipeline is specifically designed for small-sample survival analysis (~24 cy
 | `random_state=42` everywhere     | Full reproducibility despite stochastic CV      | `yeye_v2.py:174-175` |
 | IBS vs Kaplan-Meier comparison   | Detects if features actually help vs baseline   | `yeye_v2.py:244-248` |
 
+### Limits of This Approach
+
+These controls reduce overfitting risk, but they do not remove small-sample uncertainty.
+
+| Risk                                       | Current mitigation                              | Residual limitation                                     |
+| ------------------------------------------ | ----------------------------------------------- | ------------------------------------------------------- |
+| High metric variance with tiny folds       | 20 outer evaluations via repeated CV            | Individual folds still use about 6 test cycles          |
+| Over-complex trees on small data           | `max_depth=1`, `min_samples_leaf=5`             | Conservative bias may miss subtle interactions          |
+| Selection noise in hyperparameter search   | Compact 18-combination grid                     | Similar-performing settings can still swap between runs |
+| Data leakage from tuning                   | Nested CV split design                          | No explicit time-ordered holdout test yet               |
+| Point predictions for maintenance planning | Full survival curve output                      | No confidence interval on B10/RUL in current code       |
+| Censoring support needed for future data   | Survival framework supports `event/time` target | Current extracted dataset is all observed events        |
+
 ## Current Results
 
 Results from the latest verified run on `grinderdataver2.csv` (24 cycles extracted):
@@ -213,6 +243,13 @@ Results from the latest verified run on `grinderdataver2.csv` (24 cycles extract
 | IBS (KM baseline)   | 0.2497 ± 0.0079    |
 | Improvement over KM | 78.2%              |
 | IBS quality         | Excellent (< 0.15) |
+
+### Reading These Numbers at n~24
+
+- `C-index = 0.8750 ± 0.1168` is directionally strong, but fold-to-fold volatility is expected with about 6 test samples per outer fold.
+- `IBS = 0.0544` is excellent and substantially better than KM baseline, but still measured under the current dataset regime and time window selection (`yeye_v2.py:232-233`).
+- `B10 = 1117h` and `RUL = 535h` are point estimates from one inferred state, not interval estimates. Use them as planning signals, not absolute deadlines.
+- Final refit score (`0.9000`) comes from the full-data CV refit stage (`yeye_v2.py:224`), while `0.8750` is the nested outer-fold estimate. They answer different questions and are expected to differ.
 
 ### Parameter Stability
 
@@ -245,7 +282,38 @@ Core regularization parameters are completely stable. Only `learning_rate` and `
 | B10 lifetime          | 1117 hours |
 | Remaining useful life | 535 hours  |
 
-## Suggested Improvements
+## Known Limitations
+
+1. **No uncertainty intervals on B10/RUL**
+   - The implementation reports point estimates only (`yeye_v2.py:303-314`).
+2. **No explicit temporal holdout experiment**
+   - Validation uses shuffled K-fold strategy; time-order robustness is not yet benchmarked.
+3. **Single-machine training context**
+   - Reported performance is from one dataset and should not be assumed fleet-wide without additional validation.
+4. **All extracted training cycles are observed events**
+   - Current cycle extraction appends `event=True` for each cycle (`yeye_v2.py:99`), so mixed censoring behavior is not empirically stress-tested on this dataset.
+5. **Data quality dependence on source logging**
+   - Unknown statuses and coerced non-numeric rows reduce usable data, which can materially affect small-sample model stability.
+
+## Model Governance and Monitoring
+
+Recommended operating guardrails for this model:
+
+| Trigger                          | Suggested threshold                                               | Action                                                          |
+| -------------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------- |
+| New completed cycles accumulated | Every 3-5 new cycles                                              | Re-run nested CV and compare with current baseline              |
+| C-index degradation              | Mean outer C-index < 0.75 across two consecutive reruns           | Inspect data quality and retrain                                |
+| Feature value drift              | Large range shift vs documented min/max from preprocessing output | Validate sensors before trusting prediction                     |
+| KM parity/loss                   | Model IBS >= KM IBS                                               | Treat model as not adding value; retrain before operational use |
+| New unseen status values         | Any status outside `KNOWN_STATUSES`                               | Update status mapping and revalidate pipeline                   |
+
+Operational decision policy:
+
+- Treat RUL as a decision input, not an autonomous maintenance command.
+- Apply a safety buffer in scheduling due to missing confidence intervals.
+- Keep versioned run records (git SHA + key metrics) for auditability and drift tracking.
+
+## Roadmap
 
 Prioritized technical improvements for the next iteration:
 
@@ -259,8 +327,14 @@ Prioritized technical improvements for the next iteration:
    - Add time-sliced Brier diagnostics or calibration plots to verify probability quality over early/mid/late horizons.
 5. **Define retraining policy (medium impact)**
    - Introduce concrete retraining triggers (e.g., data volume threshold, degradation in C-index/IBS, or shift in status distribution).
+6. **Formalize run logging (medium impact)**
+   - Persist nested CV metrics and selected parameters per run for trend analysis and governance audits.
+7. **Add temporal holdout validation (high impact)**
+   - Complement shuffled nested CV with a time-ordered experiment to assess drift sensitivity.
+8. **Bootstrap B10/RUL uncertainty bands (high impact)**
+   - Estimate percentile intervals around B10 and RUL to support risk-aware maintenance windows.
 
-These are roadmap items and are not part of the current implementation.
+These are roadmap items and are not part of the current implementation in `yeye_v2.py`.
 
 ## Outputs
 
