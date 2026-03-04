@@ -181,8 +181,8 @@ class GrinderAIOptimized:
 
         n_outer = outer_cv.get_n_splits(X)
         print(f"[*] Nested Cross-Validation ({n_outer} outer folds)...")
-        print(f"    Outer: RepeatedKFold(4 folds × 5 repeats)")
-        print(f"    Inner: GridSearchCV với KFold(3 folds)")
+        print("    Outer: RepeatedKFold(4 folds × 5 repeats)")
+        print("    Inner: GridSearchCV với KFold(3 folds)")
 
         for fold_idx, (train_idx, test_idx) in enumerate(outer_cv.split(X), 1):
             X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
@@ -290,7 +290,7 @@ class GrinderAIOptimized:
 
         # Phân tích ổn định tham số
         print(f"\n{'-' * 55}")
-        print(f" ỔN ĐỊNH THAM SỐ (% folds chọn mỗi giá trị)")
+        print(" ỔN ĐỊNH THAM SỐ (% folds chọn mỗi giá trị)")
         print(f"{'-' * 55}")
         all_keys = sorted(fold_params[0].keys())
         for key in all_keys:
@@ -307,7 +307,7 @@ class GrinderAIOptimized:
 
         rul = max(0, b10_time - current_runtime)
 
-        print(f"\n >>> KẾT QUẢ DỰ BÁO CUỐI CÙNG <<<")
+        print("\n >>> KẾT QUẢ DỰ BÁO CUỐI CÙNG <<<")
         print(f" - Máy đã chạy được  : {current_runtime:.2f} giờ")
         print(f" - Ngưỡng an toàn B10: {b10_time:.2f} giờ")
         print(f" - THỜI GIAN CÒN LẠI : {rul:.2f} GIỜ")
@@ -318,8 +318,8 @@ class GrinderAIOptimized:
         plt.step(
             surv_func.x, surv_func.y, where="post", lw=2, label="Survival Probability"
         )
-        plt.axhline(0.9, color="red", linestyle="--", label=f"B10 Threshold")
-        plt.axvline(x=current_runtime, color="orange", label=f"Current Runtime")
+        plt.axhline(0.9, color="red", linestyle="--", label="B10 Threshold")
+        plt.axvline(x=current_runtime, color="orange", label="Current Runtime")
         plt.title("Reliability Analysis (Optimized Gradient Boosting)")
         plt.xlabel("Hours of Operation")
         plt.ylabel("Reliability")
